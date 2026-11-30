@@ -1,6 +1,8 @@
 import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   WASocket,
 } from '@whiskeysockets/baileys';
 import axios from 'axios';
@@ -20,6 +22,25 @@ export class WhatsAppBot implements MessengerProvider {
   private initialized = false;
   private latestQr: string | null = null;
   private manualDisconnect = false;
+  private reconnectAttempts = 0;
+
+  // A versão do protocolo embutida no Baileys 6.7.24 (última da linha 6.x) é fixa.
+  // Quando o WhatsApp deprecia essa versão, o servidor recusa o handshake (erro 405).
+  private async resolveWaVersion(): Promise<[number, number, number] | undefined> {
+    try {
+      const { version, isLatest } = await fetchLatestWaWebVersion({});
+      if (isLatest) return version as [number, number, number];
+    } catch (err) {
+      console.warn('[WhatsApp] Falha ao obter versão do WhatsApp Web:', err instanceof Error ? err.message : err);
+    }
+    try {
+      const { version } = await fetchLatestBaileysVersion();
+      return version as [number, number, number];
+    } catch (err) {
+      console.warn('[WhatsApp] Falha ao obter versão do Baileys:', err instanceof Error ? err.message : err);
+    }
+    return undefined;
+  }
 
   hasExistingAuth(): boolean {
     try {
@@ -40,9 +61,13 @@ export class WhatsAppBot implements MessengerProvider {
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
+    const version = await this.resolveWaVersion();
+    console.log(`[WhatsApp] Usando versão do protocolo: ${version ? version.join('.') : 'padrão do Baileys'}`);
+
     this.socket = makeWASocket({
       auth: state,
       printQRInTerminal: true,
+      ...(version ? { version } : {}),
     });
 
     this.socket.ev.on('creds.update', saveCreds);
@@ -57,6 +82,7 @@ export class WhatsAppBot implements MessengerProvider {
 
       if (connection === 'open') {
         this.connected = true;
+        this.reconnectAttempts = 0;
         this.latestQr = null;
         console.log('[WhatsApp] Conectado com sucesso!');
       }
@@ -78,9 +104,18 @@ export class WhatsAppBot implements MessengerProvider {
           this.clearAuthState();
           console.log('[WhatsApp] Deslogado. Reconecte pelo dashboard.');
         } else {
-          console.log('[WhatsApp] Desconectado. Reconectando...');
+          // Backoff exponencial (3s → 5min) para não martelar o servidor do WhatsApp
+          // (reconexão imediata em loop pode levar a bloqueio do número/IP).
+          this.reconnectAttempts++;
+          const delay = Math.min(3000 * 2 ** (this.reconnectAttempts - 1), 5 * 60 * 1000);
+          console.log(
+            `[WhatsApp] Desconectado (código ${statusCode ?? 'desconhecido'}: ${(lastDisconnect?.error as any)?.message ?? 'sem detalhe'}). ` +
+            `Tentativa ${this.reconnectAttempts}, reconectando em ${Math.round(delay / 1000)}s...`
+          );
           this.initialized = false;
-          this.initialize();
+          setTimeout(() => {
+            this.initialize().catch((e) => console.error('[WhatsApp] Falha ao reconectar:', e));
+          }, delay);
         }
       }
     });
