@@ -1,6 +1,6 @@
 import express from 'express';
 import path from 'path';
-import { getPendingCount, getProductsByStatus, getProductById, insertProduct, updateProductStatus, updateProductDetails, moveProductToTop, moveProductToBottom } from '../db/products.repo';
+import { getPendingCount, getProductsByStatus, getProductById, insertProduct, productExists, updateProductStatus, updateProductDetails, moveProductToTop, moveProductToBottom } from '../db/products.repo';
 import { getPostingConfig, updatePostingConfig } from '../db/posting-config.repo';
 import { getAllGroups, insertGroup, removeGroup, toggleGroup } from '../db/groups.repo';
 import { getPostCount, getLastPostTime } from '../db/post-history.repo';
@@ -18,7 +18,13 @@ import { generateHeadline, generateHeadlineOrThrow } from '../services/headline-
 import { getAIConfig, updateAIConfig } from '../db/ai-config.repo';
 import { marketplaceManager } from '../marketplace/marketplace-manager';
 import { getMarketplaceConfig, updateMarketplaceConfig } from '../db/marketplace-config.repo';
-import { searchShopeeOffers } from '../marketplace/shopee/shopee-api';
+import {
+  searchShopeeOffers,
+  SHOPEE_CATEGORIES,
+  discoverShopeeCategory,
+  isShopeeCategory,
+  isShopeeConfigured,
+} from '../marketplace/shopee/shopee-api';
 
 export function createWebServer(
   marketplace: MarketplaceProvider,
@@ -259,19 +265,69 @@ export function createWebServer(
     }
   });
 
+  // Categorias Shopee (por palavra-chave) vêm primeiro; as do ML seguem depois.
   app.get('/api/categories', async (_req, res) => {
+    const shopeeCats = isShopeeConfigured()
+      ? SHOPEE_CATEGORIES.map(({ id, name }) => ({ id, name }))
+      : [];
+    let mlCats: Array<{ id: string; name: string }> = [];
     try {
-      const cats = await getCategories();
-      res.json(cats);
+      mlCats = await getCategories();
+    } catch (err: any) {
+      if (!shopeeCats.length) return res.status(500).json({ error: err.message });
+    }
+    res.json([...shopeeCats, ...mlCats]);
+  });
+
+  app.get('/api/discover/:categoryId', async (req, res) => {
+    try {
+      const categoryId = req.params.categoryId;
+      if (isShopeeCategory(categoryId)) {
+        const products = await discoverShopeeCategory(categoryId, 30);
+        return res.json(products.map(p => ({ ...p, id: p.externalId })));
+      }
+      const products = await discoverByCategory(categoryId, 20);
+      res.json(products.map(p => ({ ...p, externalId: p.id, marketplace: 'mercadolivre', affiliateUrl: null })));
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.get('/api/discover/:categoryId', async (req, res) => {
+  // Adiciona à fila um produto já obtido na aba Descobrir (sem buscar de novo pela URL,
+  // que para a Shopee depende de raspar a página e perde preço/desconto).
+  app.post('/api/products/add-discovered', async (req, res) => {
+    const p = req.body?.product;
+    if (!p?.externalId || !p?.marketplace || !p?.title || !p?.productUrl || !(Number(p.price) > 0)) {
+      return res.status(400).json({ error: 'Produto inválido' });
+    }
     try {
-      const products = await discoverByCategory(req.params.categoryId, 20);
-      res.json(products);
+      if (productExists(String(p.externalId), p.marketplace)) {
+        return res.status(409).json({ error: 'Produto já está na fila ou já foi postado' });
+      }
+      const price = Number(p.price);
+      const originalPrice = p.originalPrice ? Number(p.originalPrice) : null;
+      const headline = await generateHeadline(p.title, p.category);
+      const id = insertProduct({
+        externalId: String(p.externalId),
+        marketplace: p.marketplace,
+        title: p.title,
+        headline: headline || null,
+        price,
+        originalPrice,
+        currency: 'BRL',
+        imageUrl: p.imageUrl || '',
+        productUrl: p.productUrl,
+        affiliateUrl: p.affiliateUrl || null,
+        category: p.category || null,
+        condition: 'new',
+        soldQuantity: p.soldQuantity != null ? Number(p.soldQuantity) : null,
+        freeShipping: Boolean(p.freeShipping),
+        couponCode: null,
+        source: 'manual',
+        discountPercent: null,
+      });
+      await tryAttachPoolCoupon(id, p.marketplace, p.category || null).catch(() => {});
+      res.json({ success: true, id, headline });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }

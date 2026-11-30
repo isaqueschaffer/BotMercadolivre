@@ -991,7 +991,8 @@
       <div class="card">
         <h3>Categorias Monitoradas</h3>
         <p style="font-size:13px;color:var(--text2);margin-bottom:16px">
-          Selecione as categorias para o sistema buscar automaticamente. Se nenhuma for selecionada, usa as 10 categorias mais populares.
+          Selecione as categorias para o sistema buscar automaticamente. Se nenhuma for selecionada, usa as 10 categorias mais populares do Mercado Livre.
+          A Shopee (categorias "Shopee · ...") é sempre consultada quando configurada: se nenhuma categoria Shopee for marcada, o sistema rotaciona por todas.
         </p>
         <div id="ad-categories" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px">
           <div class="empty" style="width:100%">Carregando categorias...</div>
@@ -1556,27 +1557,30 @@
       try {
         const products = await api('/discover/' + catId);
         if (products.error) throw new Error(products.error);
+        discoverResults = products;
         if (!products.length) {
           list.innerHTML = '<div class="empty">Nenhum destaque encontrado para esta categoria</div>';
           return;
         }
 
-        list.innerHTML = products.map(p => {
+        list.innerHTML = products.map((p, idx) => {
           const discount = p.originalPrice && p.originalPrice > p.price
             ? Math.round(((p.originalPrice - p.price) / p.originalPrice) * 100) : 0;
+          const store = p.marketplace === 'shopee' ? '🟠 Shopee' : '🟡 Mercado Livre';
+          const sold = p.soldQuantity ? ' · ' + p.soldQuantity + ' vendidos' : '';
           return `
             <div class="product-item">
               <img src="${p.imageUrl}" alt="" onerror="this.src='data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2264%22 height=%2264%22><rect fill=%22%23242836%22 width=%2264%22 height=%2264%22/><text fill=%22%238b8fa3%22 x=%2232%22 y=%2236%22 text-anchor=%22middle%22 font-size=%2212%22>IMG</text></svg>'">
               <div class="product-info">
                 <div class="title">${esc(p.title)}</div>
-                <div class="meta">${p.freeShipping ? '🚚 Frete grátis · ' : ''}${p.category}</div>
+                <div class="meta">${store} · ${p.freeShipping ? '🚚 Frete grátis · ' : ''}${esc(p.category || '')}${sold}</div>
                 <div class="price">
                   ${p.originalPrice ? '<span class="old-price">R$ ' + fmt(p.originalPrice) + '</span>' : ''}
                   R$ ${fmt(p.price)}
                   ${discount ? '<span class="discount">-' + discount + '%</span>' : ''}
                 </div>
               </div>
-              <button class="btn-success btn-small" onclick="addFromDiscover('${esc(p.productUrl)}')">+ Fila</button>
+              <button class="btn-success btn-small" onclick="addFromDiscover(${idx})">+ Fila</button>
             </div>
           `;
         }).join('');
@@ -1585,9 +1589,17 @@
       }
     }
 
-    async function addFromDiscover(url) {
+    let discoverResults = [];
+
+    async function addFromDiscover(idx) {
+      const p = discoverResults[idx];
+      if (!p) return;
       try {
-        const res = await api('/products/add', { method: 'POST', body: { url } });
+        // Shopee: envia o produto já descoberto (preço, desconto e link de afiliado).
+        // Mercado Livre: mantém o fluxo antigo de buscar pela URL.
+        const res = p.marketplace === 'shopee'
+          ? await api('/products/add-discovered', { method: 'POST', body: { product: p } })
+          : await api('/products/add', { method: 'POST', body: { url: p.productUrl } });
         if (res.error) throw new Error(res.error);
         showToast('Adicionado à fila!');
         loadStatus();

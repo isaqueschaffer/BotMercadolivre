@@ -31,6 +31,8 @@ export function generateShopeeAuthHeader(appId: string, secret: string, payloadS
   return `SHA256 Credential=${appId},Timestamp=${timestamp},Signature=${signature}`;
 }
 
+const SHOPEE_MAX_ATTEMPTS = 5;
+
 export async function executeShopeeGraphQL<T = any>(query: string, variables?: Record<string, unknown>): Promise<T> {
   const cfg = getMarketplaceConfig();
   if (!cfg.shopeeAppId || !cfg.shopeeSecret) {
@@ -41,26 +43,37 @@ export async function executeShopeeGraphQL<T = any>(query: string, variables?: R
   if (variables) payloadObj.variables = variables;
 
   const payloadStr = JSON.stringify(payloadObj);
-  const timestamp = Math.floor(Date.now() / 1000);
-  const authHeader = generateShopeeAuthHeader(cfg.shopeeAppId, cfg.shopeeSecret, payloadStr, timestamp);
 
-  const response = await axios.post<{ data?: T; errors?: Array<{ message: string }> }>(
-    SHOPEE_GRAPHQL_URL,
-    payloadStr,
-    {
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: authHeader,
-      },
-      timeout: 15000,
+  // A Affiliate API devolve "error [10000]: System Error" de forma intermitente
+  // (principalmente em buscas por palavra-chave); a mesma consulta costuma passar
+  // numa nova tentativa. Cada tentativa gera uma nova assinatura com timestamp atual.
+  for (let attempt = 1; ; attempt++) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const authHeader = generateShopeeAuthHeader(cfg.shopeeAppId, cfg.shopeeSecret, payloadStr, timestamp);
+
+    const response = await axios.post<{ data?: T; errors?: Array<{ message: string; extensions?: { code?: number } }> }>(
+      SHOPEE_GRAPHQL_URL,
+      payloadStr,
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: authHeader,
+        },
+        timeout: 15000,
+      }
+    );
+
+    const errors = response.data.errors;
+    if (!errors || errors.length === 0) {
+      return response.data.data as T;
     }
-  );
 
-  if (response.data.errors && response.data.errors.length > 0) {
-    throw new Error(`Shopee GraphQL Error: ${response.data.errors[0].message}`);
+    const transient = errors[0].extensions?.code === 10000;
+    if (!transient || attempt >= SHOPEE_MAX_ATTEMPTS) {
+      throw new Error(`Shopee GraphQL Error: ${errors[0].message}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500 * attempt));
   }
-
-  return response.data.data as T;
 }
 
 export async function generateShopeeShortLink(originUrl: string, subIds: string[] = ['bot']): Promise<string> {
@@ -84,12 +97,55 @@ export async function generateShopeeShortLink(originUrl: string, subIds: string[
   }
 }
 
+/**
+ * "Categorias" da Shopee usadas na aba Descobrir e no Auto Discovery.
+ * A Affiliate API não aceita filtro por productCatId (retorna System Error),
+ * então cada categoria é uma busca por palavra-chave ordenada por mais vendidos.
+ * Palavra-chave vazia = mais vendidos gerais (listType 0).
+ */
+export const SHOPEE_CATEGORIES: Array<{ id: string; name: string; keyword: string }> = [
+  { id: 'shopee:top', name: 'Shopee · Mais vendidos', keyword: '' },
+  { id: 'shopee:fone', name: 'Shopee · Fones de ouvido', keyword: 'fone' },
+  { id: 'shopee:celular', name: 'Shopee · Celulares e acessórios', keyword: 'celular' },
+  { id: 'shopee:smartwatch', name: 'Shopee · Smartwatch', keyword: 'smartwatch' },
+  { id: 'shopee:informatica', name: 'Shopee · Informática', keyword: 'teclado' },
+  { id: 'shopee:gamer', name: 'Shopee · Games', keyword: 'gamer' },
+  { id: 'shopee:casa', name: 'Shopee · Casa e decoração', keyword: 'organizador' },
+  { id: 'shopee:cozinha', name: 'Shopee · Cozinha', keyword: 'cozinha' },
+  { id: 'shopee:beleza', name: 'Shopee · Beleza', keyword: 'maquiagem' },
+  { id: 'shopee:perfume', name: 'Shopee · Perfumes', keyword: 'perfume' },
+  { id: 'shopee:moda', name: 'Shopee · Moda', keyword: 'camiseta' },
+  { id: 'shopee:tenis', name: 'Shopee · Calçados', keyword: 'tenis' },
+  { id: 'shopee:ferramentas', name: 'Shopee · Ferramentas', keyword: 'ferramentas' },
+  { id: 'shopee:brinquedos', name: 'Shopee · Brinquedos', keyword: 'brinquedo' },
+  { id: 'shopee:fitness', name: 'Shopee · Esporte e fitness', keyword: 'academia' },
+  { id: 'shopee:pet', name: 'Shopee · Pet', keyword: 'pet' },
+  { id: 'shopee:automotivo', name: 'Shopee · Automotivo', keyword: 'carro' },
+];
+
+export function isShopeeCategory(categoryId: string): boolean {
+  return categoryId.startsWith('shopee:');
+}
+
+export function isShopeeConfigured(): boolean {
+  const cfg = getMarketplaceConfig();
+  return Boolean(cfg.shopeeAppId && cfg.shopeeSecret);
+}
+
+/** Busca ofertas de uma categoria Shopee (ver SHOPEE_CATEGORIES). */
+export async function discoverShopeeCategory(categoryId: string, limit = 20, page = 1): Promise<MarketplaceProduct[]> {
+  const cat = SHOPEE_CATEGORIES.find(c => c.id === categoryId);
+  if (!cat) throw new Error(`Categoria Shopee desconhecida: ${categoryId}`);
+  const products = await searchShopeeOffers(cat.keyword, limit, page);
+  const label = cat.name.replace(/^Shopee · /, '');
+  return products.map(p => ({ ...p, category: label }));
+}
+
 export async function searchShopeeOffers(keyword = '', limit = 20, page = 1): Promise<MarketplaceProduct[]> {
   const query = `
     query {
       productOfferV2(
-        ${keyword ? `keyword: "${keyword.replace(/"/g, '\\"')}",` : ''}
-        listType: 0,
+        ${keyword ? `keyword: "${keyword.replace(/"/g, '\\"')}",` : 'listType: 0,'}
         sortType: 2,
         page: ${page},
         limit: ${limit}
